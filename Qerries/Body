@@ -1,0 +1,651 @@
+create or replace PACKAGE BODY PKG_OPERATION_MANAGEMENT AS
+
+    -- 1. CREATE OPERATION
+    PROCEDURE CREATE_OPERATION (
+        P_TITLE             IN OPERATIONS.OPERATION_TITLE%TYPE,
+        P_DESCRIPTION       IN OPERATIONS.DESCRIPTION%TYPE,
+        P_CREATED_BY        IN USERS.USER_ID%TYPE,
+        P_DEADLINE          IN OPERATIONS.DEADLINE%TYPE,
+        P_PRIORITY          IN OPERATIONS.PRIORITY%TYPE,
+        P_OPERATION_ID      OUT OPERATIONS.OPERATION_ID%TYPE
+    )
+    IS
+        V_USER_ROLE USERS.USER_ROLE%TYPE;
+    BEGIN
+
+        -- Check the role of the user creating the operation
+        SELECT USER_ROLE
+        INTO V_USER_ROLE
+        FROM USERS
+        WHERE USER_ID = P_CREATED_BY;
+
+        -- Only managers and department heads can create operations
+        IF V_USER_ROLE NOT IN ('MANAGER', 'DEPARTMENT_HEAD') THEN
+            RAISE_APPLICATION_ERROR(
+                -20001,
+                'You are not authorized to create operations.'
+            );
+        END IF;
+
+        -- Generate a new operation ID
+        P_OPERATION_ID := SEQ_OPERATIONS.NEXTVAL;
+
+        -- Insert the new operation
+        INSERT INTO OPERATIONS (
+            OPERATION_ID,
+            OPERATION_TITLE,
+            DESCRIPTION,
+            CREATED_BY_USER_ID,
+            DEADLINE,
+            PRIORITY
+        )
+        VALUES (
+            P_OPERATION_ID,
+            P_TITLE,
+            P_DESCRIPTION,
+            P_CREATED_BY,
+            P_DEADLINE,
+            P_PRIORITY
+        );
+
+    END CREATE_OPERATION;
+
+
+    -- 2. ASSIGN TO DEPARTMENT ------------------------------------------------
+
+    PROCEDURE ASSIGN_TO_DEPARTMENT (
+    P_OPERATION_ID  IN OPERATIONS.OPERATION_ID%TYPE,
+    P_DEPARTMENT_ID IN DEPARTMENTS.DEPARTMENT_ID%TYPE,
+    P_ASSIGNED_BY   IN USERS.USER_ID%TYPE
+)
+IS
+    V_USER_ROLE USERS.USER_ROLE%TYPE;
+    V_USER_DEPARTMENT_ID EMPLOYEES.DEPARTMENT_ID%TYPE;
+
+BEGIN
+    -- Get the role and department of the user
+    SELECT U.USER_ROLE, E.DEPARTMENT_ID
+    INTO V_USER_ROLE, V_USER_DEPARTMENT_ID
+    FROM USERS U
+    JOIN EMPLOYEES E
+        ON U.EMPLOYEE_ID = E.EMPLOYEE_ID
+    WHERE U.USER_ID = P_ASSIGNED_BY;
+
+    -- Check authorization
+    IF V_USER_ROLE = 'EMPLOYEE' THEN
+        RAISE_APPLICATION_ERROR(
+            -20002,
+            'Employees cannot assign operations.'
+        );
+
+    ELSIF V_USER_ROLE = 'DEPARTMENT_HEAD'
+          AND V_USER_DEPARTMENT_ID <> P_DEPARTMENT_ID THEN
+        RAISE_APPLICATION_ERROR(
+            -20003,
+            'You can only assign operations to your own department.'
+        );
+    END IF;
+
+    -- Create department assignment
+    INSERT INTO OPERATION_ASSIGNMENTS (
+        ASSIGNMENT_ID,
+        OPERATION_ID,
+        DEPARTMENT_ID,
+        ASSIGNED_BY_USER_ID
+    )
+    VALUES (
+        SEQ_ASSIGNMENTS.NEXTVAL,
+        P_OPERATION_ID,
+        P_DEPARTMENT_ID,
+        P_ASSIGNED_BY
+    );
+
+END ASSIGN_TO_DEPARTMENT;
+
+
+    -- 3. ASSIGN TO EMPLOYEE --------------------------------------------------
+    PROCEDURE ASSIGN_TO_EMPLOYEE (
+    P_ASSIGNMENT_ID IN OPERATION_ASSIGNMENTS.ASSIGNMENT_ID%TYPE,
+    P_EMPLOYEE_ID   IN EMPLOYEES.EMPLOYEE_ID%TYPE,
+    P_ASSIGNED_BY   IN USERS.USER_ID%TYPE
+)
+IS
+    V_USER_ROLE USERS.USER_ROLE%TYPE;
+    V_USER_DEPARTMENT_ID EMPLOYEES.DEPARTMENT_ID%TYPE;
+    V_ASSIGNMENT_DEPARTMENT_ID OPERATION_ASSIGNMENTS.DEPARTMENT_ID%TYPE;
+
+BEGIN
+    -- Get the user's role and department
+    SELECT U.USER_ROLE, E.DEPARTMENT_ID
+    INTO V_USER_ROLE, V_USER_DEPARTMENT_ID
+    FROM USERS U
+    JOIN EMPLOYEES E
+        ON U.EMPLOYEE_ID = E.EMPLOYEE_ID
+    WHERE U.USER_ID = P_ASSIGNED_BY;
+
+    -- Get the assignment's department
+    SELECT DEPARTMENT_ID
+    INTO V_ASSIGNMENT_DEPARTMENT_ID
+    FROM OPERATION_ASSIGNMENTS
+    WHERE ASSIGNMENT_ID = P_ASSIGNMENT_ID;
+
+    -- Check authorization
+    IF V_USER_ROLE NOT IN ('MANAGER', 'DEPARTMENT_HEAD') THEN
+        RAISE_APPLICATION_ERROR(-20004,
+            'You are not authorized to assign employees.');
+
+    ELSIF V_USER_ROLE = 'DEPARTMENT_HEAD'
+          AND V_USER_DEPARTMENT_ID <> V_ASSIGNMENT_DEPARTMENT_ID THEN
+        RAISE_APPLICATION_ERROR(-20005,
+            'You can only assign employees within your department.');
+    END IF;
+
+    -- Ensure employee belongs to the assignment department
+    UPDATE OPERATION_ASSIGNMENTS
+    SET EMPLOYEE_ID = P_EMPLOYEE_ID,
+        ASSIGNED_BY_USER_ID = P_ASSIGNED_BY
+    WHERE ASSIGNMENT_ID = P_ASSIGNMENT_ID
+      AND EXISTS (
+          SELECT 1
+          FROM EMPLOYEES
+          WHERE EMPLOYEE_ID = P_EMPLOYEE_ID
+          AND DEPARTMENT_ID = V_ASSIGNMENT_DEPARTMENT_ID
+      );
+
+    IF SQL%ROWCOUNT = 0 THEN
+        RAISE_APPLICATION_ERROR(-20006,
+            'Employee does not belong to this department.');
+    END IF;
+
+END ASSIGN_TO_EMPLOYEE;
+
+    -- 4. UPDATE TASK PROGRESS(EMPLOYEE TASK)-----------------------------------
+
+    PROCEDURE UPDATE_TASK_PROGRESS (
+    P_ASSIGNMENT_ID IN OPERATION_ASSIGNMENTS.ASSIGNMENT_ID%TYPE,
+    P_NEW_STATUS    IN OPERATION_ASSIGNMENTS.ASSIGNMENT_STATUS%TYPE,
+    P_USER_ID       IN USERS.USER_ID%TYPE,
+    P_REMARKS       IN OPERATION_HISTORY.REMARKS%TYPE
+)
+IS
+    V_EMPLOYEE_ID EMPLOYEES.EMPLOYEE_ID%TYPE;
+    V_OLD_STATUS OPERATION_ASSIGNMENTS.ASSIGNMENT_STATUS%TYPE;
+    V_OPERATION_ID OPERATIONS.OPERATION_ID%TYPE;
+
+BEGIN
+    -- Identify the employee using this account
+    SELECT EMPLOYEE_ID
+    INTO V_EMPLOYEE_ID
+    FROM USERS
+    WHERE USER_ID = P_USER_ID
+      AND USER_ROLE = 'EMPLOYEE';
+
+    -- Get the assignment information
+    SELECT OPERATION_ID, ASSIGNMENT_STATUS
+    INTO V_OPERATION_ID, V_OLD_STATUS
+    FROM OPERATION_ASSIGNMENTS
+    WHERE ASSIGNMENT_ID = P_ASSIGNMENT_ID
+      AND EMPLOYEE_ID = V_EMPLOYEE_ID;
+
+    -- Update task progress
+    UPDATE OPERATION_ASSIGNMENTS
+    SET ASSIGNMENT_STATUS = P_NEW_STATUS
+    WHERE ASSIGNMENT_ID = P_ASSIGNMENT_ID;
+
+    -- Record the change in history
+    INSERT INTO OPERATION_HISTORY (
+        HISTORY_ID,
+        OPERATION_ID,
+        ASSIGNMENT_ID,
+        CHANGED_BY_USER_ID,
+        OLD_STATUS,
+        NEW_STATUS,
+        REMARKS
+    )
+    VALUES (
+        SEQ_OPERATION_HISTORY.NEXTVAL,
+        V_OPERATION_ID,
+        P_ASSIGNMENT_ID,
+        P_USER_ID,
+        V_OLD_STATUS,
+        P_NEW_STATUS,
+        P_REMARKS
+    );
+
+-- Update the overall operation status------------------
+
+    UPDATE OPERATIONS
+    SET OPERATION_STATUS =
+        CASE
+            WHEN NOT EXISTS (
+                SELECT 1
+                FROM OPERATION_ASSIGNMENTS
+                WHERE OPERATION_ID = V_OPERATION_ID
+                  AND ASSIGNMENT_STATUS <> 'COMPLETED'
+            )
+            THEN 'COMPLETED'
+
+            WHEN EXISTS (
+                SELECT 1
+                FROM OPERATION_ASSIGNMENTS
+                WHERE OPERATION_ID = V_OPERATION_ID
+                  AND ASSIGNMENT_STATUS IN ('IN_PROGRESS', 'COMPLETED')
+            )
+            THEN 'IN_PROGRESS'
+
+            ELSE 'PENDING'
+        END
+    WHERE OPERATION_ID = V_OPERATION_ID;
+
+END UPDATE_TASK_PROGRESS;
+
+    -- 5. VIEW OPERATIONS ----------------------------------------------------
+    PROCEDURE VIEW_OPERATIONS (
+    P_RESULT OUT SYS_REFCURSOR
+)
+IS
+BEGIN
+
+    OPEN P_RESULT FOR
+        SELECT
+            O.OPERATION_ID,
+            O.OPERATION_TITLE,
+            O.DESCRIPTION,
+            O.CREATED_AT,
+            O.DEADLINE,
+            O.OPERATION_STATUS,
+            O.PRIORITY,
+            U.USERNAME AS CREATED_BY
+        FROM OPERATIONS O
+        JOIN USERS U
+            ON O.CREATED_BY_USER_ID = U.USER_ID
+        ORDER BY O.CREATED_AT DESC;
+
+END VIEW_OPERATIONS;
+
+    -- 6.Cancel operations----------------------------------------------------
+
+
+    PROCEDURE CANCEL_OPERATION (
+    P_OPERATION_ID IN OPERATIONS.OPERATION_ID%TYPE,
+    P_USER_ID      IN USERS.USER_ID%TYPE,
+    P_REMARKS      IN OPERATION_HISTORY.REMARKS%TYPE
+)
+IS
+    V_USER_ROLE USERS.USER_ROLE%TYPE;
+    V_OLD_STATUS OPERATIONS.OPERATION_STATUS%TYPE;
+
+BEGIN
+    -- Check user authorization
+    SELECT USER_ROLE
+    INTO V_USER_ROLE
+    FROM USERS
+    WHERE USER_ID = P_USER_ID;
+
+    IF V_USER_ROLE <> 'MANAGER' THEN
+        RAISE_APPLICATION_ERROR(
+            -20007,
+            'Only managers can cancel operations.'
+        );
+    END IF;
+
+    -- Get current operation status
+    SELECT OPERATION_STATUS
+    INTO V_OLD_STATUS
+    FROM OPERATIONS
+    WHERE OPERATION_ID = P_OPERATION_ID;
+
+    IF V_OLD_STATUS = 'CANCELLED' THEN
+        RAISE_APPLICATION_ERROR(
+            -20008,
+            'Operation is already cancelled.'
+        );
+    END IF;
+
+    -- Record overall operation cancellation
+    INSERT INTO OPERATION_HISTORY (
+        HISTORY_ID,
+        OPERATION_ID,
+        ASSIGNMENT_ID,
+        CHANGED_BY_USER_ID,
+        OLD_STATUS,
+        NEW_STATUS,
+        REMARKS
+    )
+    VALUES (
+        SEQ_OPERATION_HISTORY.NEXTVAL,
+        P_OPERATION_ID,
+        NULL,
+        P_USER_ID,
+        V_OLD_STATUS,
+        'CANCELLED',
+        P_REMARKS
+    );
+
+    -- Record each assignment cancellation
+    INSERT INTO OPERATION_HISTORY (
+        HISTORY_ID,
+        OPERATION_ID,
+        ASSIGNMENT_ID,
+        CHANGED_BY_USER_ID,
+        OLD_STATUS,
+        NEW_STATUS,
+        REMARKS
+    )
+    SELECT
+        SEQ_OPERATION_HISTORY.NEXTVAL,
+        OPERATION_ID,
+        ASSIGNMENT_ID,
+        P_USER_ID,
+        ASSIGNMENT_STATUS,
+        'CANCELLED',
+        P_REMARKS
+    FROM OPERATION_ASSIGNMENTS
+    WHERE OPERATION_ID = P_OPERATION_ID
+      AND ASSIGNMENT_STATUS <> 'CANCELLED';
+
+    -- Cancel all department assignments
+    UPDATE OPERATION_ASSIGNMENTS
+    SET ASSIGNMENT_STATUS = 'CANCELLED'
+    WHERE OPERATION_ID = P_OPERATION_ID
+      AND ASSIGNMENT_STATUS <> 'CANCELLED';
+
+    -- Cancel the overall operation
+    UPDATE OPERATIONS
+    SET OPERATION_STATUS = 'CANCELLED'
+    WHERE OPERATION_ID = P_OPERATION_ID;
+
+END CANCEL_OPERATION;
+
+------- 7.view my operations -----------------------------------------------------
+    PROCEDURE VIEW_MY_OPERATIONS (
+    P_USER_ID IN USERS.USER_ID%TYPE,
+    P_RESULT  OUT SYS_REFCURSOR
+)
+IS
+    V_USER_ROLE USERS.USER_ROLE%TYPE;
+    V_DEPARTMENT_ID EMPLOYEES.DEPARTMENT_ID%TYPE;
+
+BEGIN
+    SELECT U.USER_ROLE, E.DEPARTMENT_ID
+    INTO V_USER_ROLE, V_DEPARTMENT_ID
+    FROM USERS U
+    JOIN EMPLOYEES E
+        ON U.EMPLOYEE_ID = E.EMPLOYEE_ID
+    WHERE U.USER_ID = P_USER_ID;
+
+    IF V_USER_ROLE = 'MANAGER' THEN
+
+        OPEN P_RESULT FOR
+            SELECT *
+            FROM OPERATIONS
+            ORDER BY CREATED_AT DESC;
+
+    ELSE
+
+        OPEN P_RESULT FOR
+            SELECT DISTINCT O.*
+            FROM OPERATIONS O
+            JOIN OPERATION_ASSIGNMENTS A
+                ON O.OPERATION_ID = A.OPERATION_ID
+            WHERE A.DEPARTMENT_ID = V_DEPARTMENT_ID
+            ORDER BY O.CREATED_AT DESC;
+
+    END IF;
+
+END VIEW_MY_OPERATIONS;    
+
+
+
+-- 8.View my assignments----------------------------------------------------------
+
+    PROCEDURE VIEW_ASSIGNMENTS (
+    P_USER_ID IN USERS.USER_ID%TYPE,
+    P_RESULT  OUT SYS_REFCURSOR
+)
+IS
+    V_USER_ROLE USERS.USER_ROLE%TYPE;
+    V_DEPARTMENT_ID EMPLOYEES.DEPARTMENT_ID%TYPE;
+
+BEGIN
+    SELECT U.USER_ROLE, E.DEPARTMENT_ID
+    INTO V_USER_ROLE, V_DEPARTMENT_ID
+    FROM USERS U
+    JOIN EMPLOYEES E
+        ON U.EMPLOYEE_ID = E.EMPLOYEE_ID
+    WHERE U.USER_ID = P_USER_ID;
+
+    IF V_USER_ROLE = 'MANAGER' THEN
+
+        OPEN P_RESULT FOR
+            SELECT A.ASSIGNMENT_ID,
+                   O.OPERATION_TITLE,
+                   D.DEPARTMENT_NAME,
+                   E.EMPLOYEE_NAME,
+                   A.ASSIGNED_AT,
+                   A.ASSIGNMENT_STATUS,
+                   U.USERNAME AS ASSIGNED_BY
+            FROM OPERATION_ASSIGNMENTS A
+            JOIN OPERATIONS O ON A.OPERATION_ID = O.OPERATION_ID
+            JOIN DEPARTMENTS D ON A.DEPARTMENT_ID = D.DEPARTMENT_ID
+            LEFT JOIN EMPLOYEES E ON A.EMPLOYEE_ID = E.EMPLOYEE_ID
+            JOIN USERS U ON A.ASSIGNED_BY_USER_ID = U.USER_ID
+            ORDER BY A.ASSIGNED_AT DESC;
+
+    ELSE
+
+        OPEN P_RESULT FOR
+            SELECT A.ASSIGNMENT_ID,
+                   O.OPERATION_TITLE,
+                   D.DEPARTMENT_NAME,
+                   E.EMPLOYEE_NAME,
+                   A.ASSIGNED_AT,
+                   A.ASSIGNMENT_STATUS,
+                   U.USERNAME AS ASSIGNED_BY
+            FROM OPERATION_ASSIGNMENTS A
+            JOIN OPERATIONS O ON A.OPERATION_ID = O.OPERATION_ID
+            JOIN DEPARTMENTS D ON A.DEPARTMENT_ID = D.DEPARTMENT_ID
+            LEFT JOIN EMPLOYEES E ON A.EMPLOYEE_ID = E.EMPLOYEE_ID
+            JOIN USERS U ON A.ASSIGNED_BY_USER_ID = U.USER_ID
+            WHERE A.DEPARTMENT_ID = V_DEPARTMENT_ID
+            ORDER BY A.ASSIGNED_AT DESC;
+
+    END IF;
+
+END VIEW_ASSIGNMENTS;
+
+---9.View Operation summary -----------------------------------------------------
+    PROCEDURE VIEW_OPERATION_SUMMARY (
+    P_RESULT OUT SYS_REFCURSOR
+)
+IS
+BEGIN
+    OPEN P_RESULT FOR
+        SELECT
+            COUNT(*) AS TOTAL_OPERATIONS,
+
+            SUM(CASE
+                WHEN OPERATION_STATUS = 'PENDING'
+                THEN 1 ELSE 0
+            END) AS PENDING_OPERATIONS,
+
+            SUM(CASE
+                WHEN OPERATION_STATUS = 'IN_PROGRESS'
+                THEN 1 ELSE 0
+            END) AS IN_PROGRESS_OPERATIONS,
+
+            SUM(CASE
+                WHEN OPERATION_STATUS = 'COMPLETED'
+                THEN 1 ELSE 0
+            END) AS COMPLETED_OPERATIONS,
+
+            SUM(CASE
+                WHEN OPERATION_STATUS = 'CANCELLED'
+                THEN 1 ELSE 0
+            END) AS CANCELLED_OPERATIONS
+
+        FROM OPERATIONS;
+END VIEW_OPERATION_SUMMARY;
+
+-- 10. VIEW_DEPARTMENT_REPORT-------------------------------------------------------
+    PROCEDURE VIEW_DEPARTMENT_REPORT (
+    P_RESULT OUT SYS_REFCURSOR
+)
+IS
+BEGIN
+    OPEN P_RESULT FOR
+        SELECT
+            D.DEPARTMENT_ID,
+            D.DEPARTMENT_NAME,
+            COUNT(A.ASSIGNMENT_ID) AS TOTAL_ASSIGNMENTS,
+
+            SUM(CASE
+                WHEN A.ASSIGNMENT_STATUS = 'PENDING'
+                THEN 1 ELSE 0
+            END) AS PENDING,
+
+            SUM(CASE
+                WHEN A.ASSIGNMENT_STATUS = 'IN_PROGRESS'
+                THEN 1 ELSE 0
+            END) AS IN_PROGRESS,
+
+            SUM(CASE
+                WHEN A.ASSIGNMENT_STATUS = 'COMPLETED'
+                THEN 1 ELSE 0
+            END) AS COMPLETED,
+
+            SUM(CASE
+                WHEN A.ASSIGNMENT_STATUS = 'CANCELLED'
+                THEN 1 ELSE 0
+            END) AS CANCELLED
+
+        FROM DEPARTMENTS D
+        LEFT JOIN OPERATION_ASSIGNMENTS A
+            ON D.DEPARTMENT_ID = A.DEPARTMENT_ID
+
+        GROUP BY
+            D.DEPARTMENT_ID,
+            D.DEPARTMENT_NAME
+
+        ORDER BY D.DEPARTMENT_ID;
+
+END VIEW_DEPARTMENT_REPORT;
+
+-- 11.view overdue operations-------------------------------------------------
+
+    PROCEDURE VIEW_OVERDUE_OPERATIONS (
+    P_RESULT OUT SYS_REFCURSOR
+)
+IS
+BEGIN
+    OPEN P_RESULT FOR
+        SELECT
+            O.OPERATION_ID,
+            O.OPERATION_TITLE,
+            O.DEADLINE,
+            O.OPERATION_STATUS,
+            O.PRIORITY,
+            U.USERNAME AS CREATED_BY,
+            TRUNC(SYSDATE) - TRUNC(O.DEADLINE) AS DAYS_OVERDUE
+
+        FROM OPERATIONS O
+        JOIN USERS U
+            ON O.CREATED_BY_USER_ID = U.USER_ID
+
+        WHERE O.DEADLINE < TRUNC(SYSDATE)
+          AND O.OPERATION_STATUS NOT IN ('COMPLETED', 'CANCELLED')
+
+        ORDER BY O.DEADLINE ASC;
+
+END VIEW_OVERDUE_OPERATIONS;
+
+
+-- 12. View operation history---------------------------------------------------
+    PROCEDURE VIEW_OPERATION_HISTORY (
+    P_OPERATION_ID IN OPERATIONS.OPERATION_ID%TYPE,
+    P_RESULT       OUT SYS_REFCURSOR
+)
+IS
+BEGIN
+    OPEN P_RESULT FOR
+        SELECT
+            H.HISTORY_ID,
+            H.OPERATION_ID,
+            O.OPERATION_TITLE,
+            H.ASSIGNMENT_ID,
+            U.USERNAME AS CHANGED_BY,
+            H.OLD_STATUS,
+            H.NEW_STATUS,
+            H.CHANGE_DATE,
+            H.REMARKS
+        FROM OPERATION_HISTORY H
+        JOIN OPERATIONS O
+            ON H.OPERATION_ID = O.OPERATION_ID
+        JOIN USERS U
+            ON H.CHANGED_BY_USER_ID = U.USER_ID
+        WHERE H.OPERATION_ID = P_OPERATION_ID
+        ORDER BY H.CHANGE_DATE DESC, H.HISTORY_ID DESC;
+
+END VIEW_OPERATION_HISTORY;
+
+-- 13.REGISTER EMPLOYEE------------------------------------------------------------
+
+    PROCEDURE REGISTER_EMPLOYEE (
+    P_EMPLOYEE_NAME IN EMPLOYEES.EMPLOYEE_NAME%TYPE,
+    P_DEPARTMENT_ID IN EMPLOYEES.DEPARTMENT_ID%TYPE,
+    P_EMPLOYEE_ID   OUT EMPLOYEES.EMPLOYEE_ID%TYPE
+    )
+    IS
+
+BEGIN
+    -- Generate employee ID
+    SELECT NVL(MAX(EMPLOYEE_ID), 100) + 1
+    INTO P_EMPLOYEE_ID
+    FROM EMPLOYEES;
+
+    -- Register employee
+    INSERT INTO EMPLOYEES (
+        EMPLOYEE_ID,
+        EMPLOYEE_NAME,
+        DEPARTMENT_ID
+    )
+    VALUES (
+        P_EMPLOYEE_ID,
+        P_EMPLOYEE_NAME,
+        P_DEPARTMENT_ID
+    );
+
+END REGISTER_EMPLOYEE;
+
+
+-- 14.CREATE USER ACCOUNT------------------------------------------------------
+    PROCEDURE CREATE_USER_ACCOUNT (
+    P_USERNAME    IN USERS.USERNAME%TYPE,
+    P_PASSWORD    IN USERS.PASSWORD_HASH%TYPE,
+    P_EMPLOYEE_ID IN USERS.EMPLOYEE_ID%TYPE,
+    P_USER_ID     OUT USERS.USER_ID%TYPE
+)
+IS
+BEGIN
+    SELECT NVL(MAX(USER_ID), 0) + 1
+    INTO P_USER_ID
+    FROM USERS;
+
+    INSERT INTO USERS (
+        USER_ID,
+        USERNAME,
+        PASSWORD_HASH,
+        EMPLOYEE_ID,
+        USER_ROLE
+    )
+    VALUES (
+        P_USER_ID,
+        P_USERNAME,
+        P_PASSWORD,
+        P_EMPLOYEE_ID,
+        'EMPLOYEE'
+    );
+
+END CREATE_USER_ACCOUNT;
+
+END PKG_OPERATION_MANAGEMENT;
